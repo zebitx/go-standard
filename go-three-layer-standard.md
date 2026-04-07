@@ -19,8 +19,10 @@
 10. [中间件规范](#十中间件规范)
 11. [数据库规范](#十一数据库规范)
 12. [对象创建与依赖管理](#十二对象创建与依赖管理)
-13. [单元测试](#十三单元测试)
-14. [Makefile 参考](#十四makefile-参考)
+13. [JWT 与 Token 设计](#十三jwt-与-token-设计)
+14. [tools/tools.go](#十四toolstoolsgo)
+15. [单元测试](#十五单元测试)
+16. [Makefile 参考](#十六makefile-参考)
 
 ---
 
@@ -97,6 +99,7 @@ myproject/
 │
 ├── configs/                    # 配置文件（yaml，不含 Go 代码）
 │   ├── config.dev.yaml         # 开发环境
+│   ├── config.test.yaml        # 测试环境
 │   └── config.prod.yaml        # 生产环境
 │
 ├── api/                        # API 定义文件（手写的 OpenAPI / Swagger yaml）
@@ -106,6 +109,8 @@ myproject/
 │   └── pagination/             # 分页工具
 │
 ├── docs/                       # swag 自动生成的 Swagger 文档
+├── tools/
+│   └── tools.go                # //go:build tools，声明 wire/swag 工具依赖
 ├── Makefile
 ├── go.mod
 ├── go.sum
@@ -211,12 +216,26 @@ func (f *CheckoutFacade) Checkout(ctx context.Context, req *dto.CheckoutRequest)
 
 ### 5.1 Model 层
 
-Model 只描述数据库表结构，不包含业务逻辑。
+Model 只描述数据库表结构，不包含业务逻辑。所有表结构体嵌入 `BaseModel`，**禁止直接使用 `gorm.Model`**。
+
+```go
+// internal/model/base.go
+type BaseModel struct {
+    ID        int64     `gorm:"primaryKey;autoIncrement:false" json:"id"`
+    CreatedAt time.Time `gorm:"autoCreateTime"                json:"createdAt"`
+    CreatedBy string    `gorm:"size:64;default:''"            json:"createdBy"`
+    UpdatedAt time.Time `gorm:"autoUpdateTime"                json:"updatedAt"`
+    UpdatedBy string    `gorm:"size:64;default:''"            json:"updatedBy"`
+    DeletedAt int64     `gorm:"default:0;index"               json:"-"`
+}
+```
+
+**软删除规则：** `DeletedAt` 为 `int64`（Unix 毫秒），0 = 未删除，正整数 = 删除时间戳。所有查询必须显式加 `deleted_at = 0` 条件。使用 `int64` 而非 `*time.Time` 的原因：可参与联合唯一索引（多条软删除记录 DeletedAt 各不相同），且避免对 NULL 的特殊处理。
 
 ```go
 // internal/model/user.go
 type User struct {
-    gorm.Model
+    BaseModel
     Username string `gorm:"uniqueIndex;size:50;not null"`
     Email    string `gorm:"uniqueIndex;size:100;not null"`
     Password string `gorm:"size:255;not null"`
@@ -451,7 +470,7 @@ redis:
   db: 0
 
 jwt:
-  secret: "your-secret-key"
+  secret: ""      # 禁止在此填写真实值，通过环境变量 JWT_SECRET 注入
   expire: 7200
 ```
 
@@ -464,13 +483,16 @@ type Config struct {
     JWT      JWTConfig      `mapstructure:"jwt"`
 }
 
-// APP_ENV 支持：dev（默认）、prod
+// APP_ENV 支持：dev（默认）、test、prod
 func NewConfig() (*Config, error) {
     env := os.Getenv("APP_ENV")
     if env == "" {
         env = "dev"
     }
     viper.SetConfigFile(fmt.Sprintf("./configs/config.%s.yaml", env))
+    // 敏感配置通过环境变量覆盖，优先级高于配置文件
+    // 示例：JWT_SECRET、DB_PASSWORD、REDIS_PASSWORD
+    viper.AutomaticEnv()
 
     if err := viper.ReadInConfig(); err != nil {
         return nil, fmt.Errorf("加载配置文件失败 [APP_ENV=%s]: %w", env, err)
@@ -484,34 +506,56 @@ func NewConfig() (*Config, error) {
 
 ## 七、统一响应
 
+使用泛型 `R[T]`，HTTP status **全部返回 200**，业务状态通过 `code` 字段区分。
+
 ```go
 // internal/response/response.go
-type Response struct {
-    Code    int         `json:"code"`
-    Message string      `json:"message"`
-    Data    interface{} `json:"data"`
+type R[T any] struct {
+    Code    int    `json:"code"`
+    Data    T      `json:"data"`
+    Message string `json:"message"`
 }
 
-func Success(c *gin.Context, data interface{}) {
-    c.JSON(http.StatusOK, Response{
-        Code:    0,
-        Message: "success",
-        Data:    data,
-    })
+func OK[T any](data T) R[T] {
+    return R[T]{Code: 200, Data: data, Message: "success"}
 }
 
-func Fail(c *gin.Context, httpCode int, msg string) {
-    c.JSON(httpCode, Response{
-        Code:    httpCode,
-        Message: msg,
-        Data:    nil,
-    })
+func OKMsg[T any](data T, msg string) R[T] {
+    return R[T]{Code: 200, Data: data, Message: msg}
+}
+
+func Fail(code int, msg string) R[any] {
+    return R[any]{Code: code, Message: msg}
+}
+
+func FailErr(err *errors.BizError) R[any] {
+    return R[any]{Code: err.Code, Message: err.Message}
+}
+```
+
+Handler 统一使用 `c.JSON(http.StatusOK, response.OK(data))`。
+
+分页结构体同样放在 `internal/response/`：
+
+```go
+type PageQuery struct {
+    PageNo   int `form:"pageNo"   binding:"required,min=1"`
+    PageSize int `form:"pageSize" binding:"required,min=1,max=100"`
+}
+
+type PageResult[T any] struct {
+    Total    int64 `json:"total"`
+    PageNo   int   `json:"pageNo"`
+    PageSize int   `json:"pageSize"`
+    List     []T   `json:"list"`
 }
 ```
 
 ---
 
 ## 八、错误处理
+
+### 8.1 基本规则
 
 - 错误必须逐层向上传递，不得静默丢弃
 - 使用 `fmt.Errorf("描述: %w", err)` 包装错误，保留调用链
@@ -530,6 +574,48 @@ func (s *userService) GetByID(ctx context.Context, id uint) (*dto.UserResponse, 
 
 // ❌ 错误：直接返回底层错误
 return nil, err
+```
+
+### 8.2 BizError 业务错误
+
+业务错误使用 `BizError` 表达，携带业务错误码，由 Recovery 中间件统一拦截转换为响应：
+
+```go
+// internal/errors/biz_error.go
+type BizError struct {
+    Code    int
+    Message string
+}
+
+func (e *BizError) Error() string                  { return e.Message }
+func New(code int, message string) *BizError       { return &BizError{Code: code, Message: message} }
+```
+
+**内置错误码：**
+
+| 常量 | Code | Message |
+|---|---|---|
+| SUCCESS | 200 | success |
+| PARAM_ERROR | 40000 | 参数错误 |
+| UNAUTHORIZED | 40100 | 请先登录 |
+| TOKEN_EXPIRED | 40101 | 登录已过期，请重新登录 |
+| FORBIDDEN | 40300 | 无权访问 |
+| NOT_FOUND | 40400 | 资源不存在 |
+| SERVER_ERROR | 50000 | 服务器异常，请稍后再试 |
+
+Service 层抛出业务错误示例：
+
+```go
+func (s *userService) Create(ctx context.Context, req *dto.CreateUserRequest) error {
+    existing, err := s.userRepo.FindByUsername(ctx, req.Username)
+    if err != nil {
+        return fmt.Errorf("查询用户失败: %w", err)
+    }
+    if existing != nil {
+        return errors.New(40000, "用户名已存在")  // BizError，会被 Recovery 拦截并返回业务码
+    }
+    // ...
+}
 ```
 
 ---
@@ -562,9 +648,11 @@ logger.Error("数据库查询失败",
 
 ## 十、中间件规范
 
+### 10.1 注册顺序
+
 ```go
 // 注册顺序
-r.Use(middleware.Recovery())  // 1. 捕获 panic
+r.Use(middleware.Recovery())  // 1. 捕获 panic，感知 BizError
 r.Use(middleware.Trace())     // 2. 注入 TraceID
 r.Use(middleware.Logger())    // 3. 请求日志
 r.Use(middleware.Cors())      // 4. 跨域处理
@@ -572,11 +660,75 @@ r.Use(middleware.Cors())      // 4. 跨域处理
 
 | 中间件 | 说明 |
 |--------|------|
-| Recovery | 捕获 panic，防止服务崩溃 |
+| Recovery | 捕获 panic，`*BizError` 返回对应业务码，其他返回 SERVER_ERROR |
 | Trace | 每个请求注入唯一 TraceID |
 | Logger | 记录请求路径、耗时、状态码 |
 | Cors | 处理跨域请求头 |
-| Auth | 验证 JWT Token |
+| Auth | 解析 JWT Token → 查 Redis → 写 gin.Context |
+
+### 10.2 Recovery 中间件（感知 BizError）
+
+```go
+func Recovery() gin.HandlerFunc {
+    return func(c *gin.Context) {
+        defer func() {
+            if err := recover(); err != nil {
+                if bizErr, ok := err.(*errors.BizError); ok {
+                    c.JSON(http.StatusOK, response.FailErr(bizErr))
+                } else {
+                    c.JSON(http.StatusOK, response.Fail(50000, "服务器异常，请稍后再试"))
+                }
+                c.Abort()
+            }
+        }()
+        c.Next()
+    }
+}
+```
+
+### 10.3 LoginUser 上下文
+
+登录用户信息通过以下工具函数读写 gin.Context，**禁止在 Service 内直接读取 gin.Context**：
+
+```go
+// internal/middleware/context.go
+type LoginUser struct {
+    UserID      int64
+    Username    string
+    Permissions map[string]struct{}
+}
+
+func SetLoginUser(c *gin.Context, u *LoginUser) { c.Set("loginUser", u) }
+
+func GetLoginUser(c *gin.Context) (*LoginUser, bool) {
+    u, ok := c.Get("loginUser")
+    if !ok {
+        return nil, false
+    }
+    return u.(*LoginUser), true
+}
+
+func MustGetLoginUser(c *gin.Context) *LoginUser {
+    u, ok := GetLoginUser(c)
+    if !ok {
+        panic(errors.New(40100, "请先登录"))
+    }
+    return u
+}
+```
+
+Service 需要当前用户时，由 Handler 取出后**显式通过参数传入**：
+
+```go
+// Handler 层
+func (h *UserHandler) Update(c *gin.Context) {
+    loginUser := middleware.MustGetLoginUser(c)
+    h.userService.Update(c.Request.Context(), loginUser, req)
+}
+
+// Service 层签名（不依赖 gin.Context）
+func (s *userService) Update(ctx context.Context, operator *middleware.LoginUser, req *dto.UpdateUserRequest) error
+```
 
 ---
 
@@ -724,7 +876,53 @@ func Run() error {
 
 ---
 
-## 十三、单元测试
+## 十三、JWT 与 Token 设计
+
+### 13.1 设计原则
+
+- JWT Payload 只存 `user_id`（int64）和 `token_id`（UUID），**不存用户权限等业务数据**
+- 完整 `LoginUser` 序列化为 JSON 存入 Redis，JWT 只作身份凭证
+- 算法 HS256，`JWT_SECRET` 通过环境变量注入，长度不低于 32 字节，**禁止硬编码**
+
+### 13.2 Redis Token 存储
+
+```
+Key:  token:{user_id}:{token_id}
+TTL:  默认 7200 秒，每次请求续期
+Value: LoginUser JSON
+```
+
+### 13.3 Auth 中间件校验流程
+
+```
+1. 从 Authorization Header 解析 JWT
+2. 验证签名 + 过期时间
+3. 取出 user_id + token_id，查询 Redis Key
+4. Redis Key 不存在 → 401 TOKEN_EXPIRED
+5. 反序列化 LoginUser → 写入 gin.Context
+6. 续期 TTL
+```
+
+---
+
+## 十四、tools/tools.go
+
+在 `tools/tools.go` 中声明 wire/swag 工具依赖，防止 `go mod tidy` 将其从 `go.mod` 移除：
+
+```go
+//go:build tools
+
+package tools
+
+import (
+    _ "github.com/google/wire/cmd/wire"
+    _ "github.com/swaggo/swag/cmd/swag"
+)
+```
+
+---
+
+## 十五、单元测试
 
 - Service 层必须编写单元测试
 - 使用 Mock 隔离 Repository 依赖
@@ -750,10 +948,10 @@ func TestUserService_Create(t *testing.T) {
 
 ---
 
-## 十四、Makefile 参考
+## 十六、Makefile 参考
 
 ```makefile
-.PHONY: run build wire swag test lint migrate
+.PHONY: run build wire swag test lint migrate tidy
 
 run:
 	go run ./cmd/server/
@@ -775,6 +973,9 @@ lint:
 
 migrate:
 	go run ./cmd/migrate/
+
+tidy:
+	go mod tidy
 ```
 
 ---
